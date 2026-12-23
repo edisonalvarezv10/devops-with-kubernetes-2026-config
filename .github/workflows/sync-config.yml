@@ -1,0 +1,104 @@
+name: Sync configuration from code repository and validate Argo CD
+on:
+  workflow_dispatch:
+    inputs:
+      code_ref:
+        description: Code branch or production release tag
+        default: main
+        required: true
+      promote:
+        description: Promote a tagged code revision to production
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [code-updated]
+permissions:
+  contents: write
+concurrency:
+  group: config-sync
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CODE_REF: ${{ inputs.code_ref || github.event.client_payload.ref || 'main' }}
+      PROMOTE: ${{ inputs.promote || false }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import only declarative manifests from the code repository
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$CODE_REF" https://github.com/edisonalvarezv10/devops-with-kubernetes-2026.git /tmp/course-code
+          git -C /tmp/course-code rev-parse HEAD > SOURCE-REVISION
+          mkdir -p environments/{staging,production} applications evidence
+          for ns in staging production; do
+            test -d /tmp/course-code/gitops/environments/$ns
+            cp /tmp/course-code/gitops/environments/$ns/*.yaml environments/$ns/
+            python - "$ns" <<'PY'
+          import sys,yaml
+          from pathlib import Path
+          ns=sys.argv[1]
+          d=yaml.safe_load(Path('/tmp/course-code/gitops/environments/applications/'+ns+'.yaml').read_text())
+          d['spec']['source']['repoURL']='https://github.com/edisonalvarezv10/devops-with-kubernetes-2026-config.git'
+          d['spec']['source']['path']='environments/'+ns
+          Path('applications/'+ns+'.yaml').write_text(yaml.safe_dump(d,sort_keys=False))
+          PY
+          done
+          cat > README.md <<'EOF'
+          # Configuration repository — DevOps with Kubernetes 2026
+          Application source: https://github.com/edisonalvarezv10/devops-with-kubernetes-2026
+          This repository contains only deployment configuration and verification evidence. Argo CD deploys from this repository: staging tracks main, production tracks course-production. SOURCE-REVISION identifies the source code revision. Run the GitHub Actions sync workflow for a new code revision. To advance production, select a production tag and enable promote. A repository_dispatch event named code-updated can trigger a sync from the code pipeline when a scoped credential is provisioned; no cross-repository credential is stored here. Database and webhook secrets must be applied externally. The local tests use an ephemeral k3d cluster, not GKE; registry images and offsite backups are needed for a permanent environment.
+          EOF
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add environments applications README.md SOURCE-REVISION
+          if ! git diff --cached --quiet; then git commit -m "Sync deployment config from code revision $(cat SOURCE-REVISION)"; git push origin HEAD:main; fi
+          if [ -z "$(git ls-remote --heads origin course-production)" ]; then
+            git push origin HEAD:course-production
+          elif [ "$PROMOTE" = true ]; then
+            git -C /tmp/course-code show-ref --verify "refs/tags/$CODE_REF"
+            git push origin HEAD:course-production
+          fi
+      - name: Verify external configuration reconciles in a real free local cluster
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 -o /tmp/k3d
+          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
+          mkdir -p /tmp/dwk-share /tmp/dwk-todo
+          chmod 0777 /tmp/dwk-share /tmp/dwk-todo
+          k3d cluster create dwk -a 2 --wait -p '8081:80@loadbalancer' --volume /tmp/dwk-share:/mnt/dwk-shared@all --volume /tmp/dwk-todo:/mnt/dwk-todo@all
+          kubectl create namespace argocd
+          kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.1.9/manifests/install.yaml
+          python - <<'PY'
+          import yaml,subprocess
+          from pathlib import Path
+          for app in ['todo-app','todo-backend','broadcaster']:
+           d=yaml.safe_load((Path('/tmp/course-code')/app/'manifests'/'deployment.yaml').read_text())
+           image=d['spec']['template']['spec']['containers'][0]['image']
+           subprocess.run(['docker','build','-t',image,'/tmp/course-code/'+app],check=True)
+           subprocess.run(['k3d','image','import',image,'-c','dwk'],check=True)
+          PY
+          for ns in staging production; do
+            kubectl create namespace "$ns"
+            kubectl -n "$ns" create secret generic postgres-auth --from-literal=POSTGRES_USER=app --from-literal=POSTGRES_DB=app --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          done
+          # No real external service is contacted in this test.
+          kubectl -n production create secret generic broadcaster-webhook --from-literal=url=''
+          for dep in argocd-server argocd-repo-server; do kubectl -n argocd rollout status deploy/$dep --timeout=300s; done
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=300s
+          kubectl apply -f applications
+          for ns in staging production; do
+            for i in $(seq 1 100); do
+              if kubectl -n argocd get application "todo-$ns" -o json | jq -e '.status.sync.status=="Synced" and .status.health.status=="Healthy"'; then break; fi
+              [ "$i" -lt 100 ] || exit 1; sleep 3
+            done
+            kubectl -n argocd get application "todo-$ns" -o yaml > evidence/$ns-application.yaml
+            kubectl -n "$ns" exec deploy/todo-backend -- node -e 'fetch("http://127.0.0.1:8080/todos").then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(console.log).catch(e=>{console.error(e);process.exit(1)})'
+          done
+          git add evidence
+          git commit -m 'Verify both namespaces deploying from separate configuration repository'
+          git push origin HEAD:main
+      - name: Cleanup
+        if: always()
+        run: k3d cluster delete dwk || true
