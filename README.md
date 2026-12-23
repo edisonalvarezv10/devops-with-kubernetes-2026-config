@@ -1,2 +1,3 @@
-# devops-with-kubernetes-2026-config
-Declarative Kubernetes and Argo CD configuration for the DevOps with Kubernetes 2026 coursework. No secrets.
+# Configuration repository — DevOps with Kubernetes 2026
+Application source: https://github.com/edisonalvarezv10/devops-with-kubernetes-2026
+This repository contains only deployment configuration and verification evidence. Argo CD deploys from this repository: staging tracks main, production tracks course-production. SOURCE-REVISION identifies the source code revision. Run the GitHub Actions sync workflow for a new code revision. To advance production, select a production tag and enable promote. A repository_dispatch event named code-updated can trigger a sync from the code pipeline when a scoped credential is provisioned; no cross-repository credential is stored here. Database and webhook secrets must be applied externally. The local tests use an ephemeral k3d cluster, not GKE; registry images and offsite backups are needed for a permanent environment.
